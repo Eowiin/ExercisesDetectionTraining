@@ -1,0 +1,8 @@
+# Virtual environments
+.venv/
+
+# Video files
+*.mp4
+
+# Models
+models/

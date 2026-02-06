@@ -1,0 +1,5 @@
+high_plank
+idle
+low_pushup
+squat_down
+standing_neutral
