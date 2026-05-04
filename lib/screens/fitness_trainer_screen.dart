@@ -7,6 +7,8 @@ import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../services/pose_classifier.dart';
+import '../services/exercise_analyzer.dart';
+import '../services/exercise_catalog.dart';
 import '../utils/image_utils.dart';
 import '../utils/probability_smoother.dart';
 
@@ -26,6 +28,7 @@ class _FitnessTrainerScreenState extends State<FitnessTrainerScreen> {
   );
   final PoseClassifier _classifier = PoseClassifier();
   final _smoother = MapProbabilitySmoother(windowSize: 10);
+  final _exerciseAnalyzer = ExerciseSessionAnalyzer();
   static const _confidenceThreshold = 0.8;
 
   bool _isBusy = false;
@@ -33,9 +36,8 @@ class _FitnessTrainerScreenState extends State<FitnessTrainerScreen> {
   double _currentScore = 0.0;
   String? _feedback;
   List<String> _exerciseList = [];
-  String? _selectedExercise;
+  String? _selectedExerciseId;
   int _repCount = 0;
-  String? _repPhase;
 
   int _frameCounter = 0;
   DateTime _lastLog = DateTime.fromMillisecondsSinceEpoch(0);
@@ -47,8 +49,11 @@ class _FitnessTrainerScreenState extends State<FitnessTrainerScreen> {
     _initializeCamera();
     _classifier.loadModel(log: _log).then((_) {
       if (!mounted) return;
-      // For now, we explicitly support these exercises for rep counting.
-      setState(() => _exerciseList = ['squat', 'pushup']);
+      setState(() {
+        _exerciseList = ExerciseCatalog.supportedExercises
+            .map((exercise) => exercise.id)
+            .toList();
+      });
     });
   }
 
@@ -111,13 +116,19 @@ class _FitnessTrainerScreenState extends State<FitnessTrainerScreen> {
         final pose = poses.first;
         // Assumes predict() now returns a Map<String, double> of probabilities.
 
-        if (_selectedExercise != null &&
-            !_classifier.areLandmarksVisibleForExercise(pose, _selectedExercise!, log: _log)) {
+        final selectedExercise = ExerciseCatalog.byId(_selectedExerciseId);
+        if (selectedExercise != null &&
+            !_areLandmarksVisible(
+              pose,
+              selectedExercise.requiredLandmarks,
+              selectedExercise.displayName,
+            )) {
           if (mounted) {
             setState(() {
               _currentLabel = 'Please step back';
               _currentScore = 0.0;
-              _feedback = 'Cannot see full body for $_selectedExercise';
+              _feedback =
+                  'Cannot see full body for ${selectedExercise.displayName}';
             });
           }
           _isBusy = false;
@@ -134,6 +145,11 @@ class _FitnessTrainerScreenState extends State<FitnessTrainerScreen> {
           String? topLabel;
           double topScore = 0.0;
           smoothed.forEach((label, score) {
+            if (selectedExercise != null &&
+                !selectedExercise.acceptsLabel(label) &&
+                label != ExerciseCatalog.restLabel) {
+              return;
+            }
             if (score > topScore) {
               topScore = score;
               topLabel = label;
@@ -145,43 +161,25 @@ class _FitnessTrainerScreenState extends State<FitnessTrainerScreen> {
           // --- State Update Logic ---
           var newLabel = _currentLabel;
           var newScore = _currentScore;
+          var newRepCount = _repCount;
           String? newFeedback; // Start with null feedback for this frame
 
-          // Determine feedback based on the current best guess.
-          if (topLabel == 'squat_down') {
-            newFeedback = _checkSquatForm(pose);
-          }
-
-          if (_selectedExercise != null) {
-            // An exercise is selected, apply confidence and rep counting
+          if (selectedExercise != null) {
+            // An exercise is selected, apply scoped labels and rep counting.
             final label = topLabel;
             if (label != null && topScore > _confidenceThreshold) {
-              // A high-confidence prediction was made.
               newLabel = label;
               newScore = topScore;
 
-              // Define rep-counting states based on selected exercise
-              String downState = '';
-              String upState = '';
-
-              if (_selectedExercise == 'squat') {
-                downState = 'squat_down';
-                upState = 'neutral';
-              } else if (_selectedExercise == 'pushup') {
-                downState = 'pushup_down';
-                upState = 'high_plank';
-              }
-
-              // Rep counting logic
-              if (label == downState && _repPhase != 'down') {
-                _repPhase = 'down';
-                _log('Rep phase: down');
-              } else if (label == upState && _repPhase == 'down') {
-                // Rep completed on transition from down to up
-                _repPhase = 'up';
-                _repCount++;
-                _log('Rep counted: $_repCount');
-              }
+              final analysis = _exerciseAnalyzer.update(
+                exercise: selectedExercise,
+                label: label,
+                confidence: topScore,
+                pose: pose,
+                confidenceThreshold: _confidenceThreshold,
+              );
+              newRepCount = analysis.repCount;
+              newFeedback = analysis.feedback;
             }
             // If confidence is low, we don't update the label/score, so they keep their old values.
           } else {
@@ -193,10 +191,12 @@ class _FitnessTrainerScreenState extends State<FitnessTrainerScreen> {
           if (mounted &&
               (newLabel != _currentLabel ||
                   newScore != _currentScore ||
+                  newRepCount != _repCount ||
                   newFeedback != _feedback)) {
             setState(() {
               _currentLabel = newLabel;
               _currentScore = newScore;
+              _repCount = newRepCount;
               _feedback = newFeedback;
             });
           }
@@ -216,48 +216,60 @@ class _FitnessTrainerScreenState extends State<FitnessTrainerScreen> {
       return const Text('Loading exercises...');
     }
     return DropdownButton<String>(
-      value: _selectedExercise,
-      hint: const Text('Select Exercise', style: TextStyle(color: Colors.white)),
+      value: _selectedExerciseId,
+      hint: const Text(
+        'Select Exercise',
+        style: TextStyle(color: Colors.white),
+      ),
       dropdownColor: Colors.black87,
       style: const TextStyle(color: Colors.white),
       isExpanded: true,
       items: _exerciseList.map((String value) {
+        final exercise = ExerciseCatalog.byId(value);
         return DropdownMenuItem<String>(
           value: value,
-          child: Text(value.replaceAll('_', ' ').toUpperCase()),
+          child: Text((exercise?.displayName ?? value).toUpperCase()),
         );
       }).toList(),
       onChanged: (String? newValue) {
         setState(() {
-          _selectedExercise = newValue;
+          _selectedExerciseId = newValue;
           _repCount = 0;
-          _repPhase = null;
+          _exerciseAnalyzer.reset();
+          _smoother.clear();
           _currentLabel = 'Waiting...';
           _currentScore = 0.0;
+          _feedback = null;
         });
       },
     );
   }
 
-  String? _checkSquatForm(Pose pose) {
-    final landmarks = pose.landmarks;
-    final leftHip = landmarks[PoseLandmarkType.leftHip];
-    final rightHip = landmarks[PoseLandmarkType.rightHip];
-    final leftKnee = landmarks[PoseLandmarkType.leftKnee];
-    final rightKnee = landmarks[PoseLandmarkType.rightKnee];
+  bool _areLandmarksVisible(
+    Pose pose,
+    List<PoseLandmarkType> requiredLandmarks,
+    String exerciseName,
+  ) {
+    if (requiredLandmarks.isEmpty) return true;
 
-    if (leftHip != null &&
-        rightHip != null &&
-        leftKnee != null &&
-        rightKnee != null) {
-      final hipWidth = (leftHip.x - rightHip.x).abs();
-      final kneeWidth = (leftKnee.x - rightKnee.x).abs();
+    const visibilityThreshold = 0.85;
 
-      if (kneeWidth < hipWidth * 0.7) {
-        return 'Push Knees Out!';
+    for (final type in requiredLandmarks) {
+      final landmark = pose.landmarks[type];
+      if (landmark == null || landmark.likelihood < visibilityThreshold) {
+        final likelihoods = requiredLandmarks
+            .map((t) {
+              final landmark = pose.landmarks[t];
+              return '${t.name}: ${landmark?.likelihood.toStringAsFixed(2) ?? 'null'}';
+            })
+            .join(', ');
+        _log(
+          'Visibility check failed for $exerciseName. Threshold: $visibilityThreshold. Likelihoods: [$likelihoods]',
+        );
+        return false;
       }
     }
-    return 'Good Squat!';
+    return true;
   }
 
   @override
@@ -277,7 +289,7 @@ class _FitnessTrainerScreenState extends State<FitnessTrainerScreen> {
     return Scaffold(
       appBar: AppBar(
         title: _buildExerciseSelector(),
-        backgroundColor: Colors.black.withOpacity(0.5),
+        backgroundColor: Colors.black.withValues(alpha: 0.5),
       ),
       body: Stack(
         children: [
@@ -289,12 +301,12 @@ class _FitnessTrainerScreenState extends State<FitnessTrainerScreen> {
             child: Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
-                color: Colors.black.withOpacity(0.7),
+                color: Colors.black.withValues(alpha: 0.7),
                 borderRadius: BorderRadius.circular(16),
               ),
               child: Column(
                 children: [
-                  if (_selectedExercise != null)
+                  if (_selectedExerciseId != null)
                     Text(
                       'Reps: $_repCount',
                       style: const TextStyle(
@@ -303,9 +315,9 @@ class _FitnessTrainerScreenState extends State<FitnessTrainerScreen> {
                         fontWeight: FontWeight.bold,
                       ),
                     ),
-                  if (_selectedExercise != null) const SizedBox(height: 8),
+                  if (_selectedExerciseId != null) const SizedBox(height: 8),
                   Text(
-                    '$_currentLabel (${(_currentScore * 100).toStringAsFixed(1)}%)',
+                    '${ExerciseCatalog.displayLabel(_currentLabel)} (${(_currentScore * 100).toStringAsFixed(1)}%)',
                     style: const TextStyle(
                       color: Colors.white,
                       fontSize: 24,
